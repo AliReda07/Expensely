@@ -21,11 +21,18 @@ export function SmsAutoLogSheet({
   profile,
   onClose,
   onSaveToken,
+  isPremium = false,
+  onToggleAi,
 }: {
   profile: Profile | null;
   onClose: () => void;
   onSaveToken: (token: string) => Promise<{ error: string | null }>;
+  isPremium?: boolean;
+  /** Turns the AI helper on or off. Omit to hide the option. */
+  onToggleAi?: (enabled: boolean) => Promise<{ error: string | null }>;
 }) {
+  const [aiBusy, setAiBusy] = useState(false);
+  const aiOn = profile?.sms_ai_enabled === true;
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState<'url' | 'token' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -83,6 +90,50 @@ export function SmsAutoLogSheet({
             automation on your phone that watches for the message and posts its text to the URL below, with your
             token as a header.
           </p>
+
+          {onToggleAi && (
+            <div className="mb-4 rounded-xl border border-stone-200 p-3 dark:border-stone-700">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-stone-800 dark:text-stone-100">
+                    AI help reading messages
+                    <span className="ml-2 rounded-full bg-brand/10 px-1.5 py-0.5 text-[10px] font-semibold text-brand">Premium</span>
+                  </p>
+                  <p className="mt-0.5 text-xs leading-relaxed text-stone-600 dark:text-stone-400">
+                    When the usual reader can't understand a message from a bank you've set up, or can't pick a category, an AI
+                    model reads it. Card, account and phone numbers and links are removed first, but the amount, merchant and rest
+                    of the text are sent to our AI provider. Off by default.
+                  </p>
+                  {!isPremium && (
+                    <p className="mt-1 text-xs font-medium text-stone-500 dark:text-stone-400">Available with Premium.</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={aiOn && isPremium}
+                  aria-label="AI help reading messages"
+                  disabled={!isPremium || aiBusy}
+                  onClick={async () => {
+                    setAiBusy(true);
+                    setError(null);
+                    const result = await onToggleAi(!aiOn);
+                    setAiBusy(false);
+                    if (result.error) setError(result.error);
+                  }}
+                  className={`relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50 ${
+                    aiOn && isPremium ? 'bg-brand' : 'bg-stone-300 dark:bg-stone-600'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${
+                      aiOn && isPremium ? 'left-[22px]' : 'left-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          )}
 
           {webhookUrl ? (
             <>

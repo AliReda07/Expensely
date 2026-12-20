@@ -1,6 +1,7 @@
-import { createClient } from 'jsr:@supabase/supabase-js@2.112.3';
+import { createClient, type SupabaseClient } from 'jsr:@supabase/supabase-js@2.112.3';
 import {
   detectDirection,
+  extractCardLast4,
   extractTransferParty,
   instantTransferFee,
   looksLikeInstantTransfer,
@@ -12,6 +13,14 @@ import {
   parseTransaction,
 } from '../_shared/categorize.ts';
 import { sendPushNotification } from '../_shared/push.ts';
+import {
+  buildSmsPrompt,
+  categoryFromAssist,
+  maskSensitive,
+  parseSmsAiReply,
+  validateSmsAiResult,
+  type SmsAiResult,
+} from '../../../src/lib/smsAi.ts';
 
 // Left open deliberately, unlike ask-proxy: the caller here is a phone-side automation,
 // not a browser, so there is no origin to pin and no ambient credential for a hostile
@@ -37,6 +46,16 @@ const ACCEPT_LEGACY_URL_TOKEN = true;
 const TOKEN_HEADER = 'x-sms-token';
 
 const MAX_BODY_LENGTH = 2000;
+
+// AI fallback (premium, opt-in): a second opinion for messages the regex parser can't read or
+// can't categorise. The key and model are the same OpenRouter setup the Ask assistant uses; a
+// small model is plenty for one SMS, so the premium chat model is NOT reused here by default.
+const OPENROUTER_API_KEY = (Deno.env.get('OPENROUTER_API_KEY') ?? '').trim().replace(/^["']+|["']+$/g, '').trim();
+const SMS_AI_MODEL = Deno.env.get('SMS_AI_MODEL') ?? Deno.env.get('OPENROUTER_MODEL') ?? 'openai/gpt-4o-mini';
+const SMS_AI_DAILY_CAP = Number(Deno.env.get('SMS_AI_DAILY_CAP') ?? 60);
+// The caller is a phone automation waiting on this response, so don't hold it long: past this
+// the message is handled exactly as it would be without AI.
+const SMS_AI_TIMEOUT_MS = 8000;
 // The discriminating parts of a bank SMS (amount, running balance) are well inside the
 // first 500 characters, so truncating here doesn't weaken deduplication.
 const MAX_DEDUPE_KEY_LENGTH = 500;
@@ -78,6 +97,59 @@ function toBoldUnicode(text: string): string {
 // Parsing and categorization happen locally here (see ../_shared/categorize.ts)
 // rather than round-tripping through an external LLM workflow, so behavior is
 // deterministic and the same message always produces the same result.
+/**
+ * Asks the model about one SMS. Returns a verified result, or null for any reason at all
+ * (not premium, daily cap reached, upstream error, timeout, a reply that fails validation), so
+ * the caller can carry on exactly as it would without AI.
+ */
+async function askModel(
+  admin: SupabaseClient,
+  userId: string,
+  message: string,
+  sender: string | null,
+  categories: { id: string; name: string }[],
+): Promise<SmsAiResult | null> {
+  if (!OPENROUTER_API_KEY) return null;
+  try {
+    // Premium is checked server-side on every message; the profile flag is only the user's consent.
+    const { data: premium } = await admin.rpc('is_premium', { p_user: userId });
+    if (premium !== true) return null;
+    const { data: allowed } = await admin.rpc('consume_sms_ai', { p_user: userId, p_daily_cap: SMS_AI_DAILY_CAP });
+    if (allowed !== true) return null;
+
+    const { system, user } = buildSmsPrompt(maskSensitive(message), sender, categories);
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENROUTER_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: SMS_AI_MODEL,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+        temperature: 0,
+        max_tokens: 150,
+      }),
+      signal: AbortSignal.timeout(SMS_AI_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      console.error(`SMS AI: OpenRouter ${res.status}`);
+      await admin.rpc('refund_sms_ai', { p_user: userId });
+      return null;
+    }
+    const json = await res.json().catch(() => null);
+    return validateSmsAiResult(parseSmsAiReply(json?.choices?.[0]?.message?.content), message, categories);
+  } catch (e) {
+    console.error('SMS AI failed', e instanceof Error ? e.message : e);
+    try {
+      await admin.rpc('refund_sms_ai', { p_user: userId });
+    } catch {
+      // Best effort: the user simply keeps one fewer unit of today's allowance.
+    }
+    return null;
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: CORS_HEADERS });
@@ -102,7 +174,7 @@ Deno.serve(async (req: Request) => {
 
   const { data: profile, error: profileError } = await supabaseAdmin
     .from('profiles')
-    .select('id, currency')
+    .select('id, currency, sms_ai_enabled')
     .eq('sms_token', token)
     .maybeSingle();
 
@@ -160,10 +232,33 @@ Deno.serve(async (req: Request) => {
   // signup is open, so two accounts (one extra email address) were enough to promote any
   // phrase and have it waive this gate for every user in the system, which turned promo and
   // OTP messages carrying an amount into real transactions in other people's ledgers.
-  const parsed = parseTransaction(message, categoryRows ?? [], {
+  let parsed = parseTransaction(message, categoryRows ?? [], {
     strict: true,
     bypassVerbGate: phraseCardId !== null || hasTrustedSender,
   });
+
+  // Optional AI second opinion; see askModel. It only ever runs for a premium user who turned
+  // it on, never changes what the regex parser read confidently, and every answer is checked
+  // against the original message before it is used.
+  let aiMerchant: string | null = null;
+  const aiCandidate =
+    profile.sms_ai_enabled === true &&
+    // A message the parser rejected is only worth a model call when the user has vouched for
+    // its source (a trusted sender or a saved card phrase). A promo or phishing text from an
+    // unknown number never costs a call and never reaches the model.
+    (parsed ? !parsed.category : phraseCardId !== null || hasTrustedSender);
+  if (aiCandidate) {
+    const ai = await askModel(supabaseAdmin, profile.id, message, sender, categoryRows ?? []);
+    if (parsed) {
+      const categoryId = categoryFromAssist(ai, parsed);
+      const category = categoryId ? ((categoryRows ?? []).find((c) => c.id === categoryId) ?? null) : null;
+      if (category) parsed = { ...parsed, category };
+    } else if (ai) {
+      const category = ai.categoryId ? ((categoryRows ?? []).find((c) => c.id === ai.categoryId) ?? null) : null;
+      parsed = { amount: ai.amount, type: ai.type, category, cardLast4: extractCardLast4(message) };
+      aiMerchant = ai.merchant ?? '';
+    }
+  }
   if (!parsed) {
     return textResponse("Doesn't look like a real transaction — nothing logged.");
   }
@@ -236,6 +331,12 @@ Deno.serve(async (req: Request) => {
   // amount has to be the transfer plus the fee or the app's balance drifts by that fee on
   // every transfer. The note discloses it explicitly -- a stored amount that doesn't match
   // the SMS the user can still see in their inbox is otherwise just confusing.
+  // A transaction the model read gets its merchant as the note, marked so the user can tell
+  // it wasn't read by the usual parser.
+  if (aiMerchant !== null) {
+    note = `${aiMerchant || message.slice(0, 240)} (read by AI)`;
+  }
+
   const fee = instantTransferFee(message);
   const amount = fee > 0 ? Math.round((parsed.amount + fee) * 100) / 100 : parsed.amount;
   if (fee > 0) {

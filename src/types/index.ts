@@ -73,6 +73,8 @@ export interface Profile {
   overall_budget: number | null;
   currency: string;
   sms_token: string | null;
+  /** Opt-in: let an AI model help read bank SMS the usual parser can't (premium only). */
+  sms_ai_enabled?: boolean;
 }
 
 export interface Subscription {

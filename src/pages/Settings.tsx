@@ -320,6 +320,8 @@ export function Settings() {
           profile={profile}
           onClose={() => setShowSmsSheet(false)}
           onSaveToken={(token) => updateProfile({ sms_token: token })}
+          isPremium={isPremium}
+          onToggleAi={(enabled) => updateProfile({ sms_ai_enabled: enabled })}
         />
       )}
 
