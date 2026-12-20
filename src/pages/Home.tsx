@@ -9,6 +9,7 @@ import { useTransactions } from '../hooks/useTransactions';
 import { useBalance } from '../hooks/useBalance';
 import { usePaymentDue } from '../hooks/usePaymentDue';
 import { useInstallments } from '../hooks/useInstallments';
+import { ReportWidget } from '../components/ReportWidget';
 import { describeDue, isActive, nextInstallment } from '../lib/installments';
 import { BalanceCard, type AccountOption } from '../components/BalanceCard';
 import { CardBalances } from '../components/CardBalances';
@@ -240,6 +241,8 @@ export function Home() {
           </span>
         </Link>
       )}
+
+      <ReportWidget />
 
       {profile?.overall_budget ? (
         <div className="rounded-2xl bg-white p-4 shadow-sm shadow-stone-200/60 dark:bg-stone-900 dark:shadow-black/40">
