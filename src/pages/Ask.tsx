@@ -1,7 +1,9 @@
 ﻿import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
-import { Camera, CheckCircle2, Lock, Mic, Send, Sparkles, Square, Trash2 } from 'lucide-react';
+import { Camera, CheckCircle2, Lock, Mic, RotateCcw, Send, Sparkles, Square, Trash2 } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
 import { BarChart, Bar, Cell, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import { supabase } from '../lib/supabase';
+import { useAuth } from '../contexts/AuthContext';
 import { useCategories } from '../hooks/useCategories';
 import { useProfile } from '../hooks/useProfile';
 import { useTransactions } from '../hooks/useTransactions';
@@ -31,6 +33,33 @@ interface ChatMessage {
    *  transaction, so a reply that just changed your data reads differently from one
    *  that only answered a question. */
   kind?: 'log';
+  /** A caveat shown under an assistant reply, e.g. when its figures couldn't be verified. */
+  note?: string;
+}
+
+const GREETING: ChatMessage = {
+  role: 'assistant',
+  text: 'Hi! Tell or say things like "spent 50 on food" or "add 8000 income", or snap a receipt with the camera button, and I\'ll log it for you.',
+};
+const CONSULTANT_GREETING: ChatMessage = {
+  role: 'assistant',
+  text: 'Hi! I\'m your financial consultant. Ask me about your spending, saving or installments, or tell me what you spent and I\'ll log it. I work from your own numbers.',
+};
+const MAX_STORED_MESSAGES = 40;
+const HISTORY_TURNS_SENT = 12;
+
+/** Chat saved on this device only (premium). Photos and charts are dropped to keep it small. */
+function loadSavedChat(key: string): ChatMessage[] | null {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(key) ?? 'null');
+    if (!Array.isArray(saved)) return null;
+    const valid = saved.filter(
+      (m): m is ChatMessage => !!m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string',
+    );
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
 }
 
 const TOP_CATEGORIES_PATTERN = /top\s+categor/i;
@@ -87,6 +116,8 @@ function renderWithBoldNumbers(text: string) {
 }
 
 export function Ask() {
+  const { user } = useAuth();
+  const location = useLocation();
   const { categories } = useCategories();
   const { profile } = useProfile();
   const { resolvedTheme } = useTheme();
@@ -180,13 +211,9 @@ export function Ask() {
     return { role: 'assistant', text };
   };
 
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      role: 'assistant',
-      text: 'Hi! Tell or say things like "spent 50 on food" or "add 8000 income", or snap a receipt with the camera button, and I\'ll log it for you.',
-    },
-  ]);
-  const [input, setInput] = useState('');
+  const [messages, setMessages] = useState<ChatMessage[]>([GREETING]);
+  // "Ask the consultant about this report" arrives here with the question already typed.
+  const [input, setInput] = useState(() => (location.state as { prefill?: string } | null)?.prefill ?? '');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [voiceUnsupportedNotice, setVoiceUnsupportedNotice] = useState(false);
@@ -194,6 +221,30 @@ export function Ask() {
   const voiceBaseInputRef = useRef('');
   const listEndRef = useRef<HTMLDivElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
+
+  const storageKey = user ? `expensely:chat:${user.id}` : null;
+  const restoredFor = useRef<string | null>(null);
+  // Premium chats persist on this device so the conversation survives a reload.
+  useEffect(() => {
+    if (!isPremium || !storageKey || restoredFor.current === storageKey) return;
+    restoredFor.current = storageKey;
+    setMessages(loadSavedChat(storageKey) ?? [CONSULTANT_GREETING]);
+  }, [isPremium, storageKey]);
+  useEffect(() => {
+    if (!isPremium || !storageKey || restoredFor.current !== storageKey) return;
+    const slim = messages.slice(-MAX_STORED_MESSAGES).map(({ role, text, kind, note }) => ({ role, text, kind, note }));
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(slim));
+    } catch {
+      // Storage full or blocked: the chat just won't survive a reload.
+    }
+  }, [messages, isPremium, storageKey]);
+
+  const newConversation = () => {
+    if (storageKey) localStorage.removeItem(storageKey);
+    setMessages([isPremium ? CONSULTANT_GREETING : GREETING]);
+    setError(null);
+  };
 
   const handleTranscript = (text: string) => {
     const base = voiceBaseInputRef.current;
@@ -210,12 +261,19 @@ export function Ask() {
     cancelRecording,
   } = useVoiceInput({ onTranscript: handleTranscript });
 
-  const quickReplies = [
-    'How much did I spend this month?',
-    'Can I afford a 5000 trip this weekend?',
-    'Find expenses over 1000',
-    'Show top categories',
-  ];
+  const quickReplies = isPremium
+    ? [
+        'Am I on track this month?',
+        'How can I save more each month?',
+        'Make a plan to pay off my installments',
+        'Can I afford a 15000 phone?',
+      ]
+    : [
+        'How much did I spend this month?',
+        'Can I afford a 5000 trip this weekend?',
+        'Find expenses over 1000',
+        'Show top categories',
+      ];
 
   useEffect(() => {
     return () => {
@@ -255,13 +313,16 @@ export function Ask() {
     // "afford" or "top categories" -- see LOG_INTENT_PATTERN above.
     const isLogCommand = !!image || looksLikeLogCommand(text);
 
-    if (!isLogCommand && TOP_CATEGORIES_PATTERN.test(text)) {
+    // Premium goes to the consultant instead: it answers from the full picture, not a canned reply.
+    const useShortcuts = !isLogCommand && !isPremium;
+
+    if (useShortcuts && TOP_CATEGORIES_PATTERN.test(text)) {
       setMessages((prev) => [...prev, topCategoriesReply()]);
       requestAnimationFrame(() => listEndRef.current?.scrollIntoView({ behavior: 'smooth' }));
       return;
     }
 
-    if (!isLogCommand && AFFORD_PATTERN.test(text)) {
+    if (useShortcuts && AFFORD_PATTERN.test(text)) {
       const amount = parseFirstAmount(text);
       if (amount !== null) {
         setMessages((prev) => [...prev, affordabilityReply(amount, text)]);
@@ -277,7 +338,7 @@ export function Ask() {
         ...prev,
         {
           role: 'assistant',
-          text: "You've used your free AI messages. Premium unlocks the assistant and receipt scanning. Quick answers like \"top categories\" and \"can I afford 5000\" still work.",
+          text: "You've used your free AI messages. Premium unlocks the financial consultant and receipt scanning. Quick answers like \"top categories\" and \"can I afford 5000\" still work.",
         },
       ]);
       requestAnimationFrame(() => listEndRef.current?.scrollIntoView({ behavior: 'smooth' }));
@@ -303,6 +364,10 @@ export function Ask() {
           image,
           currency: profile?.currency ?? 'EGP',
           categories: categories.map((c) => ({ id: c.id, name: c.name })),
+          // The server only uses this for premium; it re-validates it and never trusts roles.
+          history: isPremium
+            ? messages.slice(1).slice(-HISTORY_TURNS_SENT).map((m) => ({ role: m.role, content: m.text }))
+            : undefined,
         },
       });
 
@@ -323,7 +388,15 @@ export function Ask() {
 
       if (typeof data?.trial_left === 'number') setLiveTrialLeft(data.trial_left);
       const reply = typeof data?.reply === 'string' ? data.reply : "Done, but I didn't get a reply message.";
-      setMessages((prev) => [...prev, { role: 'assistant', text: reply, kind: data?.logged === true || isLogCommand ? 'log' : undefined }]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'assistant',
+          text: reply,
+          kind: data?.logged === true || isLogCommand ? 'log' : undefined,
+          note: data?.unverified === true ? "Some figures in this reply couldn't be checked against your data." : undefined,
+        },
+      ]);
       // The backend may have just written a transaction -- refetch rather than trust
       // stale numbers fetched on mount, since a later "can I afford X" in the same
       // conversation needs the post-write balance, not the one from before this send.
@@ -360,8 +433,31 @@ export function Ask() {
   return (
     <div className="flex h-full flex-col pb-16">
       <div className="px-4 pb-2 pt-6">
-        <h1 className="text-xl font-bold text-stone-800 dark:text-stone-100">Ask</h1>
-        <p className="text-sm text-stone-500 dark:text-stone-400">Tell it what happened, it updates your account.</p>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-bold text-stone-800 dark:text-stone-100">{isPremium ? 'Consultant' : 'Ask'}</h1>
+            <p className="text-sm text-stone-500 dark:text-stone-400">
+              {isPremium
+                ? 'Ask about your money, or tell it what you spent.'
+                : 'Tell it what happened, it updates your account.'}
+            </p>
+          </div>
+          {isPremium && messages.length > 1 && (
+            <button
+              type="button"
+              onClick={newConversation}
+              disabled={sending}
+              className="mt-1 flex shrink-0 items-center gap-1 rounded-full border border-stone-200 px-2.5 py-1 text-xs text-stone-600 transition-all active:scale-95 disabled:opacity-50 dark:border-stone-700 dark:text-stone-400"
+            >
+              <RotateCcw size={12} /> New chat
+            </button>
+          )}
+        </div>
+        {isPremium && (
+          <p className="mt-1 text-[11px] text-stone-400 dark:text-stone-500">
+            AI guidance based on your own data. Not licensed financial advice.
+          </p>
+        )}
       </div>
 
       <div className="flex-1 space-y-3 overflow-y-auto px-4 pb-4" role="log" aria-live="polite" aria-atomic="false">
@@ -418,6 +514,7 @@ export function Ask() {
                 <p className="whitespace-pre-wrap text-sm leading-relaxed text-stone-700 dark:text-stone-300">
                   {renderWithBoldNumbers(m.text)}
                 </p>
+                {m.note && <p className="mt-1 text-[11px] text-amber-600 dark:text-amber-400">{m.note}</p>}
               </div>
             </div>
           ),
@@ -444,9 +541,9 @@ export function Ask() {
             <Lock size={17} />
           </span>
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-stone-800 dark:text-stone-100">AI assistant is a Premium feature</p>
+            <p className="text-sm font-semibold text-stone-800 dark:text-stone-100">The financial consultant is a Premium feature</p>
             <p className="mt-0.5 text-xs leading-relaxed text-stone-600 dark:text-stone-400">
-              Log by chatting, ask about your spending, and scan receipts. Premium is launching soon.
+              Get advice on your spending, savings and installments from your own numbers, log by chatting, and scan receipts. Premium is launching soon.
             </p>
           </div>
         </div>
@@ -555,7 +652,7 @@ export function Ask() {
               aria-label="Message"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder="e.g. spent 50 on food"
+              placeholder={isPremium ? 'Ask anything, or log an expense' : 'e.g. spent 50 on food'}
               className="min-w-0 flex-1 rounded-full border border-stone-200 bg-white px-4 py-2.5 text-sm text-stone-800 outline-none transition-colors focus:border-brand dark:border-stone-700 dark:bg-stone-800 dark:text-stone-100 dark:placeholder:text-stone-500"
             />
             <button

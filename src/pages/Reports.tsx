@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { ArrowLeft, Check, ChevronRight, FileText, Lightbulb, Lock, Repeat, Sparkles, TrendingDown, TrendingUp } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, FileText, Lightbulb, Lock, MessageCircle, Repeat, Sparkles, TrendingDown, TrendingUp } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
 import { useMonthlyReports } from '../hooks/useMonthlyReports';
 import { useReportPreview } from '../hooks/useReportPreview';
@@ -310,6 +310,14 @@ function ReportView({ report: r, history }: { report: MonthlyReport; history: Mo
           <p className="text-sm leading-relaxed text-stone-800 dark:text-stone-200">{r.summary}</p>
         </div>
       )}
+
+      <Link
+        to="/ask"
+        state={{ prefill: `Go through my ${monthTitle(r.month)} report and tell me the three most important things to change next month.` }}
+        className="flex items-center justify-center gap-2 rounded-2xl border border-white/20 bg-white/90 py-3 text-sm font-semibold text-brand transition-transform active:scale-[0.99] dark:border-stone-700 dark:bg-stone-900"
+      >
+        <MessageCircle size={16} /> Ask the consultant about this report
+      </Link>
 
       <HealthCard report={r} history={history} />
 
