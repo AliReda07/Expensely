@@ -1,9 +1,11 @@
 import { NavLink } from 'react-router-dom';
-import { Home, MessageCircle, PieChart, Settings } from 'lucide-react';
+import { CalendarClock, Home, MessageCircle, PieChart, Settings, Users } from 'lucide-react';
 
 const items = [
   { to: '/', label: 'Home', icon: Home },
   { to: '/insights', label: 'Insights', icon: PieChart },
+  { to: '/family', label: 'Family', icon: Users },
+  { to: '/installments', label: 'Installments', icon: CalendarClock },
   { to: '/ask', label: 'Ask', icon: MessageCircle },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
