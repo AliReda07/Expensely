@@ -1,4 +1,6 @@
 import { createClient, type SupabaseClient } from 'jsr:@supabase/supabase-js@2';
+import { isConfirmation, sanitizeHistory, unknownFigures } from '../../../src/lib/consultant.ts';
+import { buildSnapshot, CONSULTANT_TOOLS, consultantPrompt, runConsultantTool } from './consultant.ts';
 
 // The Ask assistant, talking to OpenRouter directly (no n8n in between). The model gets four
 // tools -- log / get / update / delete a transaction -- and every one of them runs through a
@@ -30,6 +32,8 @@ interface AskRequestBody {
   currency?: string;
   /** A receipt/invoice photo as a data URL, already downscaled by the client. */
   image?: string;
+  /** Earlier turns of the conversation. Only used (after sanitising) for premium accounts. */
+  history?: unknown;
 }
 
 // Pinned to the app's own origin rather than '*'. Not exploitable either way -- auth here
@@ -49,6 +53,11 @@ const CORS_HEADERS = {
 // The message goes verbatim into an LLM prompt. Without a ceiling any signed-in user can run
 // up the OpenRouter bill by sending megabytes.
 const MAX_MESSAGE_LENGTH = 500;
+// Premium (consultant) conversations are longer and deeper: bigger messages, more tool steps and
+// a roomier reply, plus the recent chat history. Free and trial accounts keep the tight limits.
+const CONSULTANT_MAX_MESSAGE_LENGTH = 1500;
+const CONSULTANT_MAX_TOOL_ROUNDS = 8;
+const CONSULTANT_MAX_REPLY_TOKENS = 700;
 // Hard stop on the tool-calling loop so a confused model can't spin forever on our dime.
 const MAX_TOOL_ROUNDS = 5;
 const MAX_ROWS_RETURNED = 200;
@@ -271,8 +280,8 @@ async function runTool(name: string, args: ToolArgs, ctx: ToolContext): Promise<
   }
 }
 
-function systemPrompt(categories: Category[], currency: string, hasImage: boolean): string {
-  const receiptRules = hasImage
+function receiptRulesText(hasImage: boolean, currency: string): string {
+  return hasImage
     ? `
 The user attached a photo of a receipt or invoice:
 - Read the merchant, the grand total actually paid (after tax, tip and discounts) and the date.
@@ -283,6 +292,10 @@ The user attached a photo of a receipt or invoice:
 - In your reply, state the merchant, the amount and the category you chose.
 `
     : '';
+}
+
+function systemPrompt(categories: Category[], currency: string, hasImage: boolean): string {
+  const receiptRules = receiptRulesText(hasImage, currency);
   const list = categories.map((c) => `- ${c.name} (id: ${c.id})`).join('\n');
   return `You are the assistant inside a personal expense tracker. Today's date is ${todayInCairo()}. The user's currency is ${currency}.
 
@@ -310,14 +323,19 @@ interface ChatMessage {
 
 type OpenRouterResult = { message: ChatMessage } | { error: string };
 
-async function callOpenRouter(messages: ChatMessage[], model: string): Promise<OpenRouterResult> {
+async function callOpenRouter(
+  messages: ChatMessage[],
+  model: string,
+  tools: unknown[] = TOOLS,
+  maxTokens?: number,
+): Promise<OpenRouterResult> {
   const res = await fetch(OPENROUTER_URL, {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${OPENROUTER_API_KEY}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ model, messages, tools: TOOLS, temperature: 0.2 }),
+    body: JSON.stringify({ model, messages, tools, temperature: 0.2, ...(maxTokens ? { max_tokens: maxTokens } : {}) }),
     signal: AbortSignal.timeout(OPENROUTER_TIMEOUT_MS),
   });
   const data = await res.json().catch(() => null);
@@ -397,7 +415,9 @@ Deno.serve(async (req: Request) => {
   if (!message) {
     return jsonResponse({ error: 'Message is required' }, 400);
   }
-  if (message.length > MAX_MESSAGE_LENGTH) {
+  // Premium may send longer messages; the tight limit for everyone else is re-applied below
+  // once the tier is known.
+  if (message.length > CONSULTANT_MAX_MESSAGE_LENGTH) {
     return jsonResponse({ error: 'Message is too long.' }, 400);
   }
 
@@ -430,10 +450,34 @@ Deno.serve(async (req: Request) => {
   const trialLeft: number | null = typeof allowance.trial_left === 'number' ? allowance.trial_left : null;
   // The upstream failing isn't the user's doing, so give the message back.
   const refund = () => admin.rpc('refund_ai_message', { p_user: user.id, p_tier: tier });
+  if (tier !== 'premium' && message.length > MAX_MESSAGE_LENGTH) {
+    await refund();
+    return jsonResponse({ error: 'Message is too long.' }, 400);
+  }
+  const consultant = tier === 'premium';
 
   const ctx: ToolContext = { db, userId: user.id, categories };
+  const history = consultant ? sanitizeHistory(body.history) : [];
+  let system = systemPrompt(categories, currency, image !== null);
+  let consultantCtx: Parameters<typeof runConsultantTool>[2] | null = null;
+  if (consultant) {
+    consultantCtx = { db, userId: user.id, categories, userConfirmed: isConfirmation(message, history) };
+    const snapshot = await buildSnapshot(consultantCtx, currency);
+    system = consultantPrompt({
+      snapshot,
+      categoryList: categories.map((c) => `- ${c.name} (id: ${c.id})`).join('\n'),
+      receiptRules: receiptRulesText(image !== null, currency),
+      today: todayInCairo(),
+      currency,
+    });
+  }
+  // Every figure the model may legitimately quote: its instructions and snapshot, the
+  // conversation so far, and (added below) each tool result. Replies are checked against it.
+  let sourceText = `${system}\n${history.map((h) => h.content).join('\n')}\n${message}`;
+  let figureRetryUsed = false;
   const messages: ChatMessage[] = [
-    { role: 'system', content: systemPrompt(categories, currency, image !== null) },
+    { role: 'system', content: system },
+    ...history.map((h): ChatMessage => ({ role: h.role, content: h.content })),
     {
       role: 'user',
       content: image
@@ -451,8 +495,10 @@ Deno.serve(async (req: Request) => {
   let logged = false;
 
   try {
-    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      const result = await callOpenRouter(messages, model);
+    const maxRounds = consultant ? CONSULTANT_MAX_TOOL_ROUNDS : MAX_TOOL_ROUNDS;
+    const tools = consultant ? [...TOOLS, ...CONSULTANT_TOOLS] : TOOLS;
+    for (let round = 0; round < maxRounds; round++) {
+      const result = await callOpenRouter(messages, model, tools, consultant ? CONSULTANT_MAX_REPLY_TOKENS : undefined);
       if ('error' in result) {
         await refund();
         return jsonResponse({ error: 'Assistant is unavailable.', detail: result.error }, 502);
@@ -460,11 +506,25 @@ Deno.serve(async (req: Request) => {
       const reply = result.message;
 
       if (!reply.tool_calls || reply.tool_calls.length === 0) {
-        return jsonResponse({
-          reply: typeof reply.content === 'string' && reply.content.trim() ? reply.content.trim() : null,
-          logged,
-          trial_left: trialLeft,
-        });
+        const text = typeof reply.content === 'string' ? reply.content.trim() : '';
+        let unverified = false;
+        if (consultant && text) {
+          const unknown = unknownFigures(text, sourceText);
+          if (unknown.length > 0) {
+            if (!figureRetryUsed) {
+              // One chance to fix it: the figures must come from the data, not the model's head.
+              figureRetryUsed = true;
+              messages.push({ role: 'assistant', content: reply.content ?? null });
+              messages.push({
+                role: 'user',
+                content: `System check: your last reply contained figures that are not in the data: ${unknown.join(', ')}. Rewrite it using only figures from the data and tool results (call calculate for any arithmetic). Do not mention this check.`,
+              });
+              continue;
+            }
+            unverified = true;
+          }
+        }
+        return jsonResponse({ reply: text || null, logged, trial_left: trialLeft, consultant, unverified });
       }
 
       messages.push({ role: 'assistant', content: reply.content ?? null, tool_calls: reply.tool_calls });
@@ -475,7 +535,9 @@ Deno.serve(async (req: Request) => {
         } catch {
           // Malformed arguments: hand the model an error and let it retry.
         }
-        const result = await runTool(call.function.name, args, ctx);
+        const consultantResult = consultantCtx ? await runConsultantTool(call.function.name, args, consultantCtx) : undefined;
+        const result = consultantResult !== undefined ? consultantResult : await runTool(call.function.name, args, ctx);
+        sourceText += `\n${JSON.stringify(result)}`;
         if (call.function.name === 'log_transaction' && (result as { saved?: unknown })?.saved) logged = true;
         messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(result) });
       }
