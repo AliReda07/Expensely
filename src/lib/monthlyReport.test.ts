@@ -94,3 +94,108 @@ describe('buildMonthlyReport', () => {
     expect(r.tips.map((t) => t.id)).toEqual(['no-spending']);
   });
 });
+
+describe('deeper analysis', () => {
+  const tx = (type: 'expense' | 'income', amount: number, category_id: string | null, date: string, note?: string) => ({
+    type,
+    amount,
+    category_id,
+    date,
+    note,
+  });
+
+  it('compares against the usual month, not just last month', () => {
+    const r = buildMonthlyReport(
+      input({
+        transactions: [
+          tx('income', 5000, null, '2026-11-01'),
+          tx('expense', 500, 'food', '2026-11-03'),
+          tx('expense', 100, 'food', '2026-10-03'), // an unusually quiet month...
+          tx('expense', 500, 'food', '2026-09-03'),
+          tx('expense', 500, 'food', '2026-08-03'),
+        ],
+      }),
+    );
+    const line = r.categories[0];
+    expect(line.change).toBeCloseTo(4); // +400% vs last month
+    expect(line.typical).toBeCloseTo(366.67, 1);
+    expect(line.vsTypical).toBeCloseTo(0.36, 1); // but only +36% vs usual
+  });
+
+  it('finds recurring charges and small-purchase leaks', () => {
+    const txs = [
+      tx('income', 20000, null, '2026-11-01'),
+      ...['2026-09', '2026-10', '2026-11'].map((m) => tx('expense', 599, 'fun', `${m}-05`, 'Netflix + Spotify')),
+      ...Array.from({ length: 12 }, (_, i) => tx('expense', 40, 'food', `2026-11-${String(i + 6).padStart(2, '0')}`, 'coffee')),
+    ];
+    const r = buildMonthlyReport(input({ transactions: txs }));
+    expect(r.recurring?.[0]).toMatchObject({ name: 'Netflix + Spotify', amount: 599, months: 3, yearly: 7188 });
+    expect(r.leaks?.[0].category).toBe('Food');
+    expect(r.leaks?.[0].count).toBe(12);
+  });
+
+  it('scores health higher for a saver than for someone in deficit', () => {
+    const saver = buildMonthlyReport(
+      input({ transactions: [tx('income', 10000, null, '2026-11-01'), tx('expense', 2000, 'food', '2026-11-02')] }),
+    );
+    const spender = buildMonthlyReport(
+      input({ transactions: [tx('income', 1000, null, '2026-11-01'), tx('expense', 2000, 'food', '2026-11-02')] }),
+    );
+    expect(saver.health!.score).toBeGreaterThan(spender.health!.score);
+    expect(saver.health!.score).toBeLessThanOrEqual(100);
+    expect(spender.health!.score).toBeGreaterThanOrEqual(0);
+  });
+
+  it('plans next month: trims flexible categories, never bills, to reach the savings target', () => {
+    const bills = { id: 'bills', name: 'Bills', color: '#00f' };
+    const r = buildMonthlyReport(
+      input({
+        categories: [food, fun, bills],
+        installmentMonthly: 1000,
+        transactions: [
+          tx('income', 10000, null, '2026-11-01'),
+          tx('expense', 3000, 'food', '2026-11-02'),
+          tx('expense', 3000, 'fun', '2026-11-03'),
+          tx('expense', 2000, 'bills', '2026-11-04'),
+        ],
+      }),
+    );
+    const plan = r.plan!;
+    expect(plan.freeToSpend).toBe(7000); // 10000 - 1000 installments - 2000 savings target
+    const byName = Object.fromEntries(plan.suggestedBudgets.map((s) => [s.name, s]));
+    expect(byName.Bills.suggested).toBe(2000);
+    expect(byName.Bills.trimmed).toBe(false);
+    expect(byName.Food.suggested).toBeLessThan(3000);
+    expect(byName.Food.trimmed).toBe(true);
+    expect(plan.projectedSavings).toBeGreaterThan(0);
+  });
+
+  it('follows up on last month\'s advice and carries the score forward', () => {
+    const lastMonth = buildMonthlyReport(
+      input({
+        month: '2026-10',
+        transactions: [
+          tx('income', 10000, null, '2026-10-01'),
+          tx('expense', 5000, 'food', '2026-10-02'),
+          tx('expense', 4000, 'fun', '2026-10-03'),
+        ],
+      }),
+    );
+    const thisMonth = buildMonthlyReport(
+      input({
+        previousReport: lastMonth,
+        transactions: [
+          tx('income', 10000, null, '2026-11-01'),
+          tx('expense', 3000, 'food', '2026-11-02'),
+          tx('expense', 3000, 'fun', '2026-11-03'),
+          tx('expense', 5000, 'food', '2026-10-02'),
+          tx('expense', 4000, 'fun', '2026-10-03'),
+        ],
+      }),
+    );
+    const food = thisMonth.followUp?.find((f) => f.name === 'Food');
+    expect(food).toBeDefined();
+    expect(food!.change).toBeCloseTo(-0.4);
+    expect(thisMonth.health!.previousScore).toBe(lastMonth.health!.score);
+  });
+});
