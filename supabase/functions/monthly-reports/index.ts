@@ -1,5 +1,6 @@
 import { createClient } from 'jsr:@supabase/supabase-js@2.112.3';
-import { buildMonthlyReport, previousMonth, type ReportInput } from '../../../src/lib/monthlyReport.ts';
+import { buildMonthlyReport, previousMonth, type MonthlyReport, type ReportInput } from '../../../src/lib/monthlyReport.ts';
+import { buildSummaryPrompt, validateSummary, type SummaryNote } from '../../../src/lib/reportSummary.ts';
 import { cairoDateString } from '../../../src/lib/dueDate.ts';
 import { isActive } from '../../../src/lib/installments.ts';
 import { sendPushNotification } from '../_shared/push.ts';
@@ -10,6 +11,47 @@ import { sendPushNotification } from '../_shared/push.ts';
 
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+// The written summary uses the same OpenRouter setup as the Ask assistant, on the premium model.
+// Trimmed and de-quoted like ask-proxy does, since `supabase secrets set` often keeps stray quotes.
+const OPENROUTER_API_KEY = (Deno.env.get('OPENROUTER_API_KEY') ?? '').trim().replace(/^["']+|["']+$/g, '').trim();
+const SUMMARY_MODEL =
+  Deno.env.get('OPENROUTER_PREMIUM_MODEL') ?? Deno.env.get('OPENROUTER_MODEL') ?? 'openai/gpt-4o-mini';
+const SUMMARY_TIMEOUT_MS = 25_000;
+const PAGE_SIZE = 1000;
+const TIME_BUDGET_MS = 100_000;
+
+/** Asks the model for the summary text; null on any failure so the report still ships without it. */
+async function writeSummary(report: MonthlyReport, notes: SummaryNote[]): Promise<string | null> {
+  if (!OPENROUTER_API_KEY) return null;
+  try {
+    const { system, user } = buildSummaryPrompt(report, notes);
+    const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENROUTER_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: SUMMARY_MODEL,
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+        temperature: 0.4,
+        max_tokens: 300,
+      }),
+      signal: AbortSignal.timeout(SUMMARY_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      console.error(`OpenRouter ${res.status} while writing a report summary`);
+      return null;
+    }
+    const json = await res.json();
+    // Anything that quotes a figure the report doesn't contain is dropped, never shown.
+    return validateSummary(json?.choices?.[0]?.message?.content, report);
+  } catch (e) {
+    console.error('Report summary failed', e instanceof Error ? e.message : e);
+    return null;
+  }
 }
 
 function secretsMatch(a: string, b: string): boolean {
@@ -48,6 +90,9 @@ Deno.serve(async (req: Request) => {
   const prev = previousMonth(month);
   const dryRun = body.dryRun === true;
   const monthStart = `${month}-01`;
+  let historyStart = month;
+  for (let i = 0; i < 5; i++) historyStart = previousMonth(historyStart);
+  historyStart = `${historyStart}-01`;
   const [y, m] = month.split('-').map(Number);
   const monthEnd = `${month}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`;
 
@@ -60,7 +105,17 @@ Deno.serve(async (req: Request) => {
 
   const results: { userId: string; status: string }[] = [];
 
+  // Edge functions have a wall-clock limit, and each summary can take a few seconds. Stop
+  // starting new users before it, and report `partial`; the cron runs again shortly after and
+  // skips everyone who already has a report, so the rest are picked up.
+  const deadline = Date.now() + TIME_BUDGET_MS;
+  let partial = false;
+
   for (const { user_id: userId } of subs ?? []) {
+    if (Date.now() > deadline) {
+      partial = true;
+      break;
+    }
     try {
       // The database's own premium rule (status, period end, grace) is the single source of truth.
       const { data: premium } = await admin.rpc('is_premium', { p_user: userId });
@@ -80,24 +135,36 @@ Deno.serve(async (req: Request) => {
         continue;
       }
 
-      const [profile, txs, cats, budgets, plans] = await Promise.all([
-        admin.from('profiles').select('currency, overall_budget').eq('id', userId).maybeSingle(),
-        admin
+      // Six months of history feed the "usual month" comparison, recurring charges and the trend.
+      // PostgREST caps a response (1000 rows by default), so page until a short page comes back.
+      const transactions: { type: 'expense' | 'income'; amount: number; category_id: string | null; date: string; note: string | null; card_id: string | null }[] = [];
+      for (let from = 0; ; from += PAGE_SIZE) {
+        const { data: page, error: pageError } = await admin
           .from('transactions')
-          .select('type, amount, category_id, date')
+          .select('type, amount, category_id, date, note, card_id')
           .eq('user_id', userId)
-          .gte('date', `${prev}-01`)
-          .lte('date', monthEnd),
+          .gte('date', historyStart)
+          .lte('date', monthEnd)
+          .order('date')
+          .order('id')
+          .range(from, from + PAGE_SIZE - 1);
+        if (pageError) throw new Error(pageError.message);
+        for (const t of page ?? []) transactions.push({ ...t, amount: Number(t.amount) });
+        if (!page || page.length < PAGE_SIZE) break;
+      }
+
+      const [profile, cats, budgets, plans, previous] = await Promise.all([
+        admin.from('profiles').select('currency, overall_budget').eq('id', userId).maybeSingle(),
         admin.from('categories').select('id, name, color').or(`user_id.is.null,user_id.eq.${userId}`),
         admin.from('budgets').select('category_id, amount').eq('user_id', userId),
         admin
           .from('installment_plans')
           .select('id, name, monthly_amount, months_total, first_due_date, paid_count, cash_price')
           .eq('user_id', userId),
+        admin.from('monthly_reports').select('data').eq('user_id', userId).eq('month', `${prev}-01`).maybeSingle(),
       ]);
 
-      const transactions = (txs.data ?? []).map((t) => ({ ...t, amount: Number(t.amount) }));
-      if (!transactions.some((t) => (t.date as string).startsWith(month))) {
+      if (!transactions.some((t) => t.date.startsWith(month))) {
         results.push({ userId, status: 'no-activity' });
         continue;
       }
@@ -112,8 +179,23 @@ Deno.serve(async (req: Request) => {
         installmentMonthly: (plans.data ?? [])
           .filter((p) => isActive(p))
           .reduce((s, p) => s + Number(p.monthly_amount), 0),
+        previousReport: (previous.data?.data as MonthlyReport | undefined) ?? null,
       };
       const report = buildMonthlyReport(input);
+
+      // The model sees this user's own figures and their larger expenses' notes (the user chose
+      // to include notes for more personal advice); nothing about any other user.
+      const categoryName = new Map((cats.data ?? []).map((c) => [c.id, c.name]));
+      const notes: SummaryNote[] = transactions
+        .filter((t) => t.type === 'expense' && t.date.startsWith(month) && t.note?.trim())
+        .sort((a, b) => b.amount - a.amount)
+        .slice(0, 12)
+        .map((t) => ({
+          note: (t.note as string).trim().slice(0, 60),
+          category: categoryName.get(t.category_id ?? '') ?? 'Other',
+          amount: t.amount,
+        }));
+      if (!dryRun) report.summary = await writeSummary(report, notes);
 
       if (dryRun) {
         results.push({ userId, status: 'would-create' });
@@ -148,5 +230,5 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  return jsonResponse({ month, dryRun, results });
+  return jsonResponse({ month, dryRun, partial, results });
 });

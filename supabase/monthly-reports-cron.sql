@@ -7,10 +7,12 @@
 --
 -- 06:10 UTC on the 1st: the previous month is complete in Cairo time by then. The function
 -- reports on the month before "today" and skips users who already have that month's report,
--- so a retry is harmless.
+-- so a retry is harmless. It runs twice: with the AI summary each report takes a few seconds,
+-- the function stops before its time limit and says `partial`, and the second run picks up
+-- whoever was left.
 select cron.schedule(
   'monthly-reports',
-  '10 6 1 * *',
+  '10,40 6 1 * *',
   $$
   select net.http_post(
     url := 'https://qoaxxghhytqvuentfiuk.supabase.co/functions/v1/monthly-reports',
