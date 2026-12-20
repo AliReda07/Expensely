@@ -11,6 +11,7 @@ import { Settings } from './pages/Settings';
 import { Ask } from './pages/Ask';
 import { Installments } from './pages/Installments';
 import { Family } from './pages/Family';
+import { Reports } from './pages/Reports';
 import { Join } from './pages/Join';
 import { Privacy } from './pages/Privacy';
 import { peekStashedInviteToken } from './lib/family';
@@ -49,6 +50,8 @@ function App() {
         <Route path="/privacy" element={<Privacy />} />
         <Route path="/family" element={<ProtectedShell><Family /></ProtectedShell>} />
         <Route path="/installments" element={<ProtectedShell><Installments /></ProtectedShell>} />
+        <Route path="/reports" element={<ProtectedShell><Reports /></ProtectedShell>} />
+        <Route path="/reports/:month" element={<ProtectedShell><Reports /></ProtectedShell>} />
         <Route path="/settings" element={<ProtectedShell><Settings /></ProtectedShell>} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

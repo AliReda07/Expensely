@@ -1,6 +1,6 @@
 ﻿import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { Banknote, Bell, CalendarClock, ChevronRight, Download, ShieldCheck, Trash2, Users, LogOut, Sparkles, MessageSquareText, Monitor, Moon, Plus, Sun, Wallet, X } from 'lucide-react';
+import { Banknote, Bell, ChevronRight, Download, FileText, ShieldCheck, Trash2, LogOut, Sparkles, MessageSquareText, Monitor, Moon, Plus, Sun, Wallet, X } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../lib/supabase';
 import { downloadJson, exportFileName } from '../lib/dataExport';
@@ -217,23 +217,13 @@ export function Settings() {
           icon={<Wallet size={18} className="text-emerald-600 dark:text-emerald-400" />}
           iconBg="bg-emerald-50 dark:bg-emerald-500/10"
         />
-        <Link to="/family" className="block">
+        <Link to="/reports" className="block">
           <SettingsRow
             as="div"
-            label="Family"
-            sublabel="Track spending together. Members join free."
-            icon={<Users size={18} className="text-teal-600 dark:text-teal-400" />}
-            iconBg="bg-teal-50 dark:bg-teal-500/10"
-            trailing={<ChevronRight size={18} className="shrink-0 text-stone-300 dark:text-stone-600" />}
-          />
-        </Link>
-        <Link to="/installments" className="block">
-          <SettingsRow
-            as="div"
-            label="Installments"
-            sublabel="valU, Contact, Souhoola and bank plans, with reminders"
-            icon={<CalendarClock size={18} className="text-rose-600 dark:text-rose-400" />}
-            iconBg="bg-rose-50 dark:bg-rose-500/10"
+            label="Monthly reports"
+            sublabel="Detailed breakdown and tips, every month"
+            icon={<FileText size={18} className="text-indigo-600 dark:text-indigo-400" />}
+            iconBg="bg-indigo-50 dark:bg-indigo-500/10"
             trailing={<ChevronRight size={18} className="shrink-0 text-stone-300 dark:text-stone-600" />}
           />
         </Link>
