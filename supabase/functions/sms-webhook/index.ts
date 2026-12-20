@@ -326,17 +326,16 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  // A transaction the model read gets its merchant as the note (the raw text if it named none).
+  if (aiMerchant !== null) {
+    note = aiMerchant || message.slice(0, 300);
+  }
+
   // Egyptian instant transfers carry a flat fee the bank never prints in the SMS and never
   // sends a separate message for (see instantTransferFee in categorize.ts), so the recorded
   // amount has to be the transfer plus the fee or the app's balance drifts by that fee on
   // every transfer. The note discloses it explicitly -- a stored amount that doesn't match
   // the SMS the user can still see in their inbox is otherwise just confusing.
-  // A transaction the model read gets its merchant as the note, marked so the user can tell
-  // it wasn't read by the usual parser.
-  if (aiMerchant !== null) {
-    note = `${aiMerchant || message.slice(0, 240)} (read by AI)`;
-  }
-
   const fee = instantTransferFee(message);
   const amount = fee > 0 ? Math.round((parsed.amount + fee) * 100) / 100 : parsed.amount;
   if (fee > 0) {
